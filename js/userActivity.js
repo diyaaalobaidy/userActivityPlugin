@@ -26,6 +26,14 @@
         var csrfToken = container.getAttribute('data-csrf-token') || '';
 
         var currentPage = 1;
+        var currentPagination = {
+            page: 1,
+            count: 0,
+            hasPrev: false,
+            hasNext: false,
+            firstId: null,
+            lastId: null
+        };
         var currentDetailItem = null;
 
         // DOM references
@@ -153,37 +161,30 @@
         function renderPaginationControls(pagination) {
             if (!pagination) return;
             currentPage = pagination.page || 1;
-            var totalPages = pagination.totalPages || 1;
+            currentPagination = pagination;
 
             if (showingInfo) {
-                showingInfo.innerHTML = 'Showing <strong>' + escapeHtml(pagination.from) + '</strong> &ndash; <strong>' +
-                    escapeHtml(pagination.to) + '</strong> of <strong>' + escapeHtml(Number(pagination.total || 0).toLocaleString()) + '</strong> recorded activities';
+                if (pagination.count > 0 && pagination.firstId && pagination.lastId) {
+                    showingInfo.innerHTML = 'Showing <strong>' + escapeHtml(pagination.count) +
+                        '</strong> activities (IDs <strong>#' + escapeHtml(pagination.firstId) +
+                        '</strong> &ndash; <strong>#' + escapeHtml(pagination.lastId) + '</strong>)';
+                } else {
+                    showingInfo.innerHTML = 'Showing <strong>0</strong> activities';
+                }
             }
             if (pageInfoBottom) {
-                pageInfoBottom.textContent = 'Page ' + currentPage + ' of ' + totalPages;
+                pageInfoBottom.textContent = 'Page ' + currentPage;
             }
 
-            var buildButtonsHtml = function () {
-                var html = '';
-                var prevDisabled = currentPage <= 1 ? 'disabled' : '';
-                var nextDisabled = currentPage >= totalPages ? 'disabled' : '';
+            var prevDisabled = !pagination.hasPrev ? 'disabled' : '';
+            var nextDisabled = !pagination.hasNext ? 'disabled' : '';
 
-                html += '<button type="button" class="ua-page-btn" data-page="1" ' + prevDisabled + '>&laquo; First</button>';
-                html += '<button type="button" class="ua-page-btn" data-page="' + (currentPage - 1) + '" ' + prevDisabled + '>&lsaquo; Prev</button>';
+            var controlsHtml =
+                '<button type="button" class="ua-page-btn" data-nav="first" ' + prevDisabled + '>&laquo; First</button>' +
+                '<button type="button" class="ua-page-btn" data-nav="prev" ' + prevDisabled + '>&lsaquo; Prev</button>' +
+                '<span class="ua-page-btn ua-page-btn-active" style="cursor:default;">Page ' + escapeHtml(currentPage) + '</span>' +
+                '<button type="button" class="ua-page-btn" data-nav="next" ' + nextDisabled + '>Next &rsaquo;</button>';
 
-                var startP = Math.max(1, currentPage - 2);
-                var endP = Math.min(totalPages, currentPage + 2);
-                for (var p = startP; p <= endP; p++) {
-                    var activeCls = (p === currentPage) ? 'ua-page-btn-active' : '';
-                    html += '<button type="button" class="ua-page-btn ' + activeCls + '" data-page="' + p + '">' + p + '</button>';
-                }
-
-                html += '<button type="button" class="ua-page-btn" data-page="' + (currentPage + 1) + '" ' + nextDisabled + '>Next &rsaquo;</button>';
-                html += '<button type="button" class="ua-page-btn" data-page="' + totalPages + '" ' + nextDisabled + '>Last &raquo;</button>';
-                return html;
-            };
-
-            var controlsHtml = buildButtonsHtml();
             if (paginationTop) paginationTop.innerHTML = controlsHtml;
             if (paginationBottom) paginationBottom.innerHTML = controlsHtml;
         }
@@ -244,11 +245,46 @@
             tableBody.innerHTML = rowsHtml;
         }
 
-        function loadLogs(page) {
+        function loadStats(forceRefresh) {
+            if (!apiUrls.fetchStats) return;
+            var sep = apiUrls.fetchStats.indexOf('?') !== -1 ? '&' : '?';
+            var url = forceRefresh ? (apiUrls.fetchStats + sep + 'refresh=1') : apiUrls.fetchStats;
+
+            fetch(url, {
+                method: 'GET',
+                headers: { 'Accept': 'application/json' },
+                credentials: 'same-origin'
+            })
+                .then(function (res) { return res.json(); })
+                .then(function (data) {
+                    if (data && data.status && data.stats) {
+                        updateKpiStats(data.stats);
+                    }
+                })
+                .catch(function (err) {
+                    console.error('[UserActivityPlugin] Failed loading stats', err);
+                });
+        }
+
+        function loadLogs(nav) {
             if (!apiUrls.fetchLogs) return;
             updateExportLinks();
 
-            var params = getFilterParams(page || 1);
+            var nextPage = 1;
+            var params = getFilterParams(1);
+
+            if (nav === 'next' && currentPagination.lastId) {
+                nextPage = currentPage + 1;
+                params.set('beforeId', String(currentPagination.lastId));
+                params.set('page', String(nextPage));
+            } else if (nav === 'prev' && currentPagination.firstId) {
+                nextPage = Math.max(1, currentPage - 1);
+                params.set('afterId', String(currentPagination.firstId));
+                params.set('page', String(nextPage));
+            } else {
+                params.set('page', '1');
+            }
+
             var sep = apiUrls.fetchLogs.indexOf('?') !== -1 ? '&' : '?';
             var url = apiUrls.fetchLogs + sep + params.toString();
 
@@ -265,7 +301,7 @@
                 .then(function (data) {
                     if (tableBody) tableBody.style.opacity = '1';
                     if (data && data.status) {
-                        updateKpiStats(data.stats);
+                        if (data.stats) updateKpiStats(data.stats);
                         renderTableRows(data.items || []);
                         renderPaginationControls(data.pagination);
                     }
@@ -437,7 +473,8 @@
 
         if (refreshBtn) {
             refreshBtn.addEventListener('click', function () {
-                loadLogs(currentPage);
+                loadLogs('first');
+                loadStats(true);
             });
         }
 
@@ -445,9 +482,9 @@
         container.addEventListener('click', function (e) {
             var pageBtn = e.target.closest('.ua-page-btn');
             if (pageBtn && !pageBtn.disabled) {
-                var targetPage = parseInt(pageBtn.getAttribute('data-page') || '1', 10);
-                if (targetPage > 0) {
-                    loadLogs(targetPage);
+                var nav = pageBtn.getAttribute('data-nav');
+                if (nav) {
+                    loadLogs(nav);
                 }
                 return;
             }
@@ -541,15 +578,20 @@
 
         // Initialize initial pagination buttons
         if (paginationBottom) {
-            var initPage = parseInt(paginationBottom.getAttribute('data-page') || '1', 10);
-            var initTotalPages = parseInt(paginationBottom.getAttribute('data-total-pages') || '1', 10);
             renderPaginationControls({
-                page: initPage,
-                totalPages: initTotalPages,
-                from: container.querySelectorAll('#uaAuditTableBody tr[data-activity-id]').length > 0 ? 1 : 0,
-                to: container.querySelectorAll('#uaAuditTableBody tr[data-activity-id]').length,
-                total: (document.getElementById('uaStatTotal') ? document.getElementById('uaStatTotal').textContent.replace(/,/g, '') : 0)
+                page: parseInt(paginationBottom.getAttribute('data-page') || '1', 10),
+                count: parseInt(paginationBottom.getAttribute('data-count') || '0', 10),
+                hasPrev: paginationBottom.getAttribute('data-has-prev') === '1',
+                hasNext: paginationBottom.getAttribute('data-has-next') === '1',
+                firstId: paginationBottom.getAttribute('data-first-id') ? parseInt(paginationBottom.getAttribute('data-first-id'), 10) : null,
+                lastId: paginationBottom.getAttribute('data-last-id') ? parseInt(paginationBottom.getAttribute('data-last-id'), 10) : null
             });
+        }
+
+        // Load KPI stats asynchronously if they weren't warm in cache during initial page render
+        var kpiGrid = container.querySelector('.ua-kpi-grid');
+        if (kpiGrid && kpiGrid.getAttribute('data-stats-loaded') === '0') {
+            loadStats(false);
         }
 
         updateExportLinks();

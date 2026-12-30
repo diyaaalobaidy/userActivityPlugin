@@ -48,7 +48,7 @@ class UserActivityHandler extends Handler
         // Restrict EVERY operation strictly to Site Administrator (ROLE_ID_SITE_ADMIN)
         $this->addRoleAssignment(
             [Role::ROLE_ID_SITE_ADMIN],
-            ['index', 'fetchLogs', 'viewDetails', 'exportCsv', 'exportJson', 'purgeLogs']
+            ['index', 'fetchLogs', 'fetchStats', 'viewDetails', 'exportCsv', 'exportJson', 'purgeLogs']
         );
     }
 
@@ -127,15 +127,16 @@ class UserActivityHandler extends Handler
             ['contexts' => ['backend']]
         );
 
-        // Gather summary statistics and filter dropdown options
-        $stats = $this->getSummaryStats();
+        // Use cached stats for instant page load; if cold, JS loads them asynchronously via fetchStats
+        $stats = $this->getCachedSummaryStats();
         $filterOptions = $this->getFilterOptions();
 
-        // Build initial page of logs
-        $queryResult = $this->queryLogs($request, 1, 25);
+        // Build initial page of logs using fast keyset pagination (no COUNT(*) or OFFSET)
+        $queryResult = $this->queryLogs($request, 25);
 
         $apiUrls = [
             'fetchLogs' => $plugin->getPageUrl($request, 'fetchLogs'),
+            'fetchStats' => $plugin->getPageUrl($request, 'fetchStats'),
             'viewDetails' => $plugin->getPageUrl($request, 'viewDetails'),
             'exportCsv' => $plugin->getPageUrl($request, 'exportCsv'),
             'exportJson' => $plugin->getPageUrl($request, 'exportJson'),
@@ -188,12 +189,13 @@ class UserActivityHandler extends Handler
         $baseUrl = $request->getBaseUrl();
         $pluginUrl = $baseUrl . '/' . $plugin->getPluginPath();
 
-        $stats = $this->getSummaryStats();
+        $stats = $this->getCachedSummaryStats() ?? $this->getSummaryStats();
         $filterOptions = $this->getFilterOptions();
-        $queryResult = $this->queryLogs($request, 1, 25);
+        $queryResult = $this->queryLogs($request, 25);
 
         $apiUrls = [
             'fetchLogs' => $plugin->getPageUrl($request, 'fetchLogs'),
+            'fetchStats' => $plugin->getPageUrl($request, 'fetchStats'),
             'viewDetails' => $plugin->getPageUrl($request, 'viewDetails'),
             'exportCsv' => $plugin->getPageUrl($request, 'exportCsv'),
             'exportJson' => $plugin->getPageUrl($request, 'exportJson'),
@@ -218,7 +220,7 @@ class UserActivityHandler extends Handler
     }
 
     /**
-     * AJAX endpoint: Fetch filtered & paginated logs + live summary stats
+     * AJAX endpoint: Fetch filtered & keyset-paginated logs (fast, no COUNT(*) or stats scan)
      */
     public function fetchLogs($args, $request)
     {
@@ -226,18 +228,38 @@ class UserActivityHandler extends Handler
         UserActivityHelper::ensureTableExists();
         UserActivityRecorder::flushPendingLogs();
 
-        $page = max(1, (int) ($request->getUserVar('page') ?: 1));
         $perPage = min(200, max(10, (int) ($request->getUserVar('perPage') ?: 25)));
+        $beforeId = $request->getUserVar('beforeId') ? (int) $request->getUserVar('beforeId') : null;
+        $afterId = $request->getUserVar('afterId') ? (int) $request->getUserVar('afterId') : null;
+        $page = max(1, (int) ($request->getUserVar('page') ?: 1));
 
-        $result = $this->queryLogs($request, $page, $perPage);
-        $stats = $this->getSummaryStats();
+        $result = $this->queryLogs($request, $perPage, $beforeId, $afterId, $page);
+
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode([
+            'status' => true,
+            'stats' => $this->getCachedSummaryStats(),
+            'items' => $result['items'],
+            'pagination' => $result['pagination'],
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
+    /**
+     * AJAX endpoint: Fetch summary KPI stats asynchronously so page load never blocks
+     */
+    public function fetchStats($args, $request)
+    {
+        $this->assertAdminOrAbort($request);
+        UserActivityHelper::ensureTableExists();
+
+        $bypassCache = (bool) $request->getUserVar('refresh');
+        $stats = $this->getSummaryStats($bypassCache);
 
         header('Content-Type: application/json; charset=utf-8');
         echo json_encode([
             'status' => true,
             'stats' => $stats,
-            'items' => $result['items'],
-            'pagination' => $result['pagination'],
         ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         exit;
     }
@@ -561,47 +583,86 @@ class UserActivityHandler extends Handler
     }
 
     /**
-     * Execute paginated query and format results
+     * Execute keyset-paginated query (O(1) seek on activity_id, no COUNT(*) or OFFSET)
      */
-    protected function queryLogs($request, int $page = 1, int $perPage = 25): array
+    protected function queryLogs($request, int $perPage = 25, ?int $beforeId = null, ?int $afterId = null, int $page = 1): array
     {
         try {
             $builder = $this->buildFilteredQuery($request);
-            $total = (clone $builder)->count();
-            $totalPages = max(1, (int) ceil($total / $perPage));
-            $page = min($page, $totalPages);
-            $offset = ($page - 1) * $perPage;
 
-            // Select only columns needed for the list view to avoid loading multi-megabyte JSON/SQL text blobs
-            $rows = $builder
-                ->select([
-                    'activity_id', 'user_id', 'username', 'user_full_name', 'user_email',
-                    'user_roles', 'context_id', 'context_path', 'session_id', 'ip_address',
-                    'user_agent', 'event_category', 'event_type', 'action_summary',
-                    'table_name', 'operation', 'record_id', 'http_method', 'request_url',
-                    'created_at',
-                    DB::raw('(old_values IS NOT NULL OR new_values IS NOT NULL) AS has_diff'),
-                    DB::raw('(sql_query IS NOT NULL AND sql_query != "") AS has_sql'),
-                ])
-                ->orderByDesc('activity_id')
-                ->offset($offset)
-                ->limit($perPage)
-                ->get();
+            // Select only columns needed for the list view (never touch LONGTEXT blobs)
+            $builder->select([
+                'activity_id', 'user_id', 'username', 'user_full_name', 'user_email',
+                'user_roles', 'context_id', 'context_path', 'session_id', 'ip_address',
+                'user_agent', 'event_category', 'event_type', 'action_summary',
+                'table_name', 'operation', 'record_id', 'http_method', 'request_url',
+                'created_at',
+            ]);
+
+            $hasPrev = false;
+            $hasNext = false;
+
+            if ($beforeId !== null && $beforeId > 0) {
+                $rows = $builder
+                    ->where('activity_id', '<', $beforeId)
+                    ->orderByDesc('activity_id')
+                    ->limit($perPage + 1)
+                    ->get()
+                    ->all();
+
+                $hasNext = count($rows) > $perPage;
+                if ($hasNext) {
+                    array_pop($rows);
+                }
+                $hasPrev = true;
+            } elseif ($afterId !== null && $afterId > 0) {
+                $rows = $builder
+                    ->where('activity_id', '>', $afterId)
+                    ->orderBy('activity_id', 'asc')
+                    ->limit($perPage + 1)
+                    ->get()
+                    ->all();
+
+                $hasPrev = count($rows) > $perPage;
+                if ($hasPrev) {
+                    array_pop($rows);
+                }
+                $rows = array_reverse($rows);
+                $hasNext = count($rows) > 0;
+            } else {
+                $page = 1;
+                $rows = $builder
+                    ->orderByDesc('activity_id')
+                    ->limit($perPage + 1)
+                    ->get()
+                    ->all();
+
+                $hasNext = count($rows) > $perPage;
+                if ($hasNext) {
+                    array_pop($rows);
+                }
+                $hasPrev = false;
+            }
 
             $items = [];
             foreach ($rows as $row) {
                 $items[] = $this->formatActivityRow($row, false);
             }
 
+            $count = count($items);
+            $firstId = $count > 0 ? $items[0]['activityId'] : null;
+            $lastId = $count > 0 ? $items[$count - 1]['activityId'] : null;
+
             return [
                 'items' => $items,
                 'pagination' => [
-                    'total' => $total,
                     'page' => $page,
                     'perPage' => $perPage,
-                    'totalPages' => $totalPages,
-                    'from' => $total > 0 ? $offset + 1 : 0,
-                    'to' => min($offset + $perPage, $total),
+                    'count' => $count,
+                    'hasPrev' => $hasPrev,
+                    'hasNext' => $hasNext,
+                    'firstId' => $firstId,
+                    'lastId' => $lastId,
                 ],
             ];
         } catch (\Throwable $e) {
@@ -609,12 +670,13 @@ class UserActivityHandler extends Handler
             return [
                 'items' => [],
                 'pagination' => [
-                    'total' => 0,
                     'page' => 1,
                     'perPage' => $perPage,
-                    'totalPages' => 1,
-                    'from' => 0,
-                    'to' => 0,
+                    'count' => 0,
+                    'hasPrev' => false,
+                    'hasNext' => false,
+                    'firstId' => null,
+                    'lastId' => null,
                 ],
             ];
         }
@@ -687,49 +749,103 @@ class UserActivityHandler extends Handler
     }
 
     /**
-     * Get live summary counters for the top dashboard cards
+     * Return cached summary stats if available, or null when cache is cold
+     */
+    protected function getCachedSummaryStats(): ?array
+    {
+        if (class_exists(\Illuminate\Support\Facades\Cache::class)) {
+            try {
+                $cached = \Illuminate\Support\Facades\Cache::get('ua_summary_stats');
+                if (is_array($cached) && !empty($cached)) {
+                    return $cached;
+                }
+            } catch (\Throwable) {
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Fast approximate row count for large tables (falls back to exact COUNT(*) for small tables)
+     */
+    protected function getFastTotalCount(): int
+    {
+        try {
+            $driver = DB::connection()->getDriverName();
+            if ($driver === 'mysql' || $driver === 'mariadb') {
+                $row = DB::selectOne(
+                    'SELECT TABLE_ROWS as approx_rows FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+                    ['user_activity_logs']
+                );
+                $approx = (int) ($row->approx_rows ?? 0);
+                if ($approx >= 20000) {
+                    return $approx;
+                }
+            } elseif ($driver === 'pgsql') {
+                $row = DB::selectOne(
+                    "SELECT reltuples::bigint AS approx_rows FROM pg_class WHERE relname = ?",
+                    ['user_activity_logs']
+                );
+                $approx = (int) ($row->approx_rows ?? 0);
+                if ($approx >= 20000) {
+                    return $approx;
+                }
+            }
+        } catch (\Throwable) {
+        }
+
+        return (int) DB::table('user_activity_logs')->count();
+    }
+
+    /**
+     * Get summary counters using fast index-only scans instead of a full-table scan
      */
     public function getSummaryStats(bool $bypassCache = false): array
     {
         try {
-            if (!$bypassCache && class_exists(\Illuminate\Support\Facades\Cache::class)) {
-                try {
-                    $cached = \Illuminate\Support\Facades\Cache::get('ua_summary_stats');
-                    if (is_array($cached) && !empty($cached)) {
-                        return $cached;
-                    }
-                } catch (\Throwable) {
+            if (!$bypassCache) {
+                $cached = $this->getCachedSummaryStats();
+                if ($cached !== null) {
+                    return $cached;
                 }
             }
 
             $todayStart = date('Y-m-d 00:00:00');
 
-            // Single-pass conditional aggregation instead of 7 separate table-scanning queries
-            $row = DB::table('user_activity_logs')
-                ->selectRaw("
-                    COUNT(*) as total,
-                    COUNT(CASE WHEN created_at >= ? THEN 1 END) as today,
-                    COUNT(CASE WHEN operation IN ('LOGIN', 'LOGOUT') THEN 1 END) as logins,
-                    COUNT(CASE WHEN operation = 'LOGIN_FAILED' THEN 1 END) as failedLogins,
-                    COUNT(CASE WHEN operation IN ('INSERT', 'UPDATE', 'DELETE', 'REPLACE') THEN 1 END) as dbMutations,
-                    COUNT(DISTINCT user_id) as activeUsers,
-                    COUNT(DISTINCT table_name) as distinctTables
-                ", [$todayStart])
-                ->first();
+            // Each query uses a dedicated index range scan or loose index scan
+            $total = $this->getFastTotalCount();
+            $today = (int) DB::table('user_activity_logs')->where('created_at', '>=', $todayStart)->count();
+            $logins = (int) DB::table('user_activity_logs')->whereIn('operation', ['LOGIN', 'LOGOUT'])->count();
+            $failedLogins = (int) DB::table('user_activity_logs')->where('operation', 'LOGIN_FAILED')->count();
+            $dbMutations = max(0, $total - $logins - $failedLogins);
+            $activeUsers = DB::table('user_activity_logs')
+                ->whereNotNull('user_id')
+                ->select('user_id')
+                ->groupBy('user_id')
+                ->limit(10000)
+                ->get()
+                ->count();
+            $distinctTables = DB::table('user_activity_logs')
+                ->where('table_name', '>', '')
+                ->select('table_name')
+                ->groupBy('table_name')
+                ->limit(500)
+                ->get()
+                ->count();
 
             $stats = [
-                'total' => (int) ($row->total ?? 0),
-                'today' => (int) ($row->today ?? 0),
-                'logins' => (int) ($row->logins ?? 0),
-                'failedLogins' => (int) ($row->failedLogins ?? 0),
-                'dbMutations' => (int) ($row->dbMutations ?? 0),
-                'activeUsers' => (int) ($row->activeUsers ?? 0),
-                'distinctTables' => (int) ($row->distinctTables ?? 0),
+                'total' => $total,
+                'today' => $today,
+                'logins' => $logins,
+                'failedLogins' => $failedLogins,
+                'dbMutations' => $dbMutations,
+                'activeUsers' => $activeUsers,
+                'distinctTables' => $distinctTables,
             ];
 
             if (class_exists(\Illuminate\Support\Facades\Cache::class)) {
                 try {
-                    \Illuminate\Support\Facades\Cache::put('ua_summary_stats', $stats, 120);
+                    \Illuminate\Support\Facades\Cache::put('ua_summary_stats', $stats, 300);
                 } catch (\Throwable) {
                 }
             }
@@ -765,14 +881,13 @@ class UserActivityHandler extends Handler
                 }
             }
 
-            // Tables: Query distinct table names (limited to prevent huge sort buffers)
+            // Tables: Use GROUP BY with range predicate to enable Loose Index Scan on ual_table_activity_idx
             $tables = [];
             try {
                 $tables = DB::table('user_activity_logs')
-                    ->whereNotNull('table_name')
-                    ->where('table_name', '!=', '')
+                    ->where('table_name', '>', '')
                     ->select('table_name')
-                    ->distinct()
+                    ->groupBy('table_name')
                     ->limit(150)
                     ->pluck('table_name')
                     ->toArray();

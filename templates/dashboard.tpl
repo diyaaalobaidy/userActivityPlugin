@@ -35,29 +35,29 @@
 	</div>
 
 	{* Live Summary KPI Cards *}
-	<div class="ua-kpi-grid">
+	<div class="ua-kpi-grid" data-stats-loaded="{if $stats}1{else}0{/if}">
 		<div class="ua-kpi-card ua-kpi-blue">
-			<div class="ua-kpi-value" id="uaStatTotal">{$stats.total|number_format}</div>
+			<div class="ua-kpi-value" id="uaStatTotal">{if $stats}{$stats.total|number_format}{else}&hellip;{/if}</div>
 			<div class="ua-kpi-label">{translate key="plugins.generic.userActivityPlugin.stat.totalEvents"}</div>
 		</div>
 		<div class="ua-kpi-card ua-kpi-emerald">
-			<div class="ua-kpi-value" id="uaStatToday">{$stats.today|number_format}</div>
+			<div class="ua-kpi-value" id="uaStatToday">{if $stats}{$stats.today|number_format}{else}&hellip;{/if}</div>
 			<div class="ua-kpi-label">{translate key="plugins.generic.userActivityPlugin.stat.todayEvents"}</div>
 		</div>
 		<div class="ua-kpi-card ua-kpi-indigo">
-			<div class="ua-kpi-value" id="uaStatLogins">{$stats.logins|number_format}</div>
+			<div class="ua-kpi-value" id="uaStatLogins">{if $stats}{$stats.logins|number_format}{else}&hellip;{/if}</div>
 			<div class="ua-kpi-label">{translate key="plugins.generic.userActivityPlugin.stat.authEvents"}</div>
 		</div>
 		<div class="ua-kpi-card ua-kpi-rose">
-			<div class="ua-kpi-value" id="uaStatFailedLogins">{$stats.failedLogins|number_format}</div>
+			<div class="ua-kpi-value" id="uaStatFailedLogins">{if $stats}{$stats.failedLogins|number_format}{else}&hellip;{/if}</div>
 			<div class="ua-kpi-label">{translate key="plugins.generic.userActivityPlugin.stat.failedLogins"}</div>
 		</div>
 		<div class="ua-kpi-card ua-kpi-amber">
-			<div class="ua-kpi-value" id="uaStatDbMutations">{$stats.dbMutations|number_format}</div>
+			<div class="ua-kpi-value" id="uaStatDbMutations">{if $stats}{$stats.dbMutations|number_format}{else}&hellip;{/if}</div>
 			<div class="ua-kpi-label">{translate key="plugins.generic.userActivityPlugin.stat.dbMutations"}</div>
 		</div>
 		<div class="ua-kpi-card ua-kpi-purple">
-			<div class="ua-kpi-value" id="uaStatActiveUsers">{$stats.activeUsers|number_format}</div>
+			<div class="ua-kpi-value" id="uaStatActiveUsers">{if $stats}{$stats.activeUsers|number_format}{else}&hellip;{/if}</div>
 			<div class="ua-kpi-label">{translate key="plugins.generic.userActivityPlugin.stat.activeUsers"}</div>
 		</div>
 	</div>
@@ -174,7 +174,11 @@
 	<div class="ua-table-card">
 		<div class="ua-table-toolbar">
 			<div class="ua-showing-info" id="uaShowingInfo">
-				Showing <strong>{$pagination.from}</strong> &ndash; <strong>{$pagination.to}</strong> of <strong>{$pagination.total}</strong> recorded activities
+				{if $pagination.count > 0}
+					Showing <strong>{$pagination.count}</strong> activities (IDs <strong>#{$pagination.firstId}</strong> &ndash; <strong>#{$pagination.lastId}</strong>)
+				{else}
+					Showing <strong>0</strong> activities
+				{/if}
 			</div>
 			<div class="ua-pagination-controls" id="uaPaginationTop"></div>
 		</div>
@@ -263,9 +267,15 @@
 
 		<div class="ua-table-footer">
 			<div class="ua-pagination-info" id="uaPageInfoBottom">
-				Page {$pagination.page} of {$pagination.totalPages}
+				Page {$pagination.page}
 			</div>
-			<div class="ua-pagination-controls" id="uaPaginationBottom" data-page="{$pagination.page}" data-total-pages="{$pagination.totalPages}"></div>
+			<div class="ua-pagination-controls" id="uaPaginationBottom"
+				data-page="{$pagination.page}"
+				data-count="{$pagination.count}"
+				data-has-prev="{if $pagination.hasPrev}1{else}0{/if}"
+				data-has-next="{if $pagination.hasNext}1{else}0{/if}"
+				data-first-id="{$pagination.firstId|default:''}"
+				data-last-id="{$pagination.lastId|default:''}"></div>
 		</div>
 	</div>
 
