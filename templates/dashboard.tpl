@@ -10,7 +10,7 @@
 {extends file="layouts/backend.tpl"}
 
 {block name="page"}
-<div id="userActivityDashboard" class="ua-dashboard-container" data-api-urls='{$apiUrlsJson|escape:"html"}'>
+<div id="userActivityDashboard" class="ua-dashboard-container" data-api-urls='{$apiUrlsJson|escape:"html"}' data-csrf-token="{$csrfToken|escape}">
 	{* Top Header Banner *}
 	<div class="ua-header-banner">
 		<div class="ua-header-title-area">
@@ -22,10 +22,10 @@
 			<button type="button" id="uaRefreshBtn" class="ua-btn ua-btn-secondary" title="{translate key="plugins.generic.userActivityPlugin.refresh"}">
 				🔄 {translate key="plugins.generic.userActivityPlugin.refresh"}
 			</button>
-			<a href="{$apiUrls.exportCsv|escape}" id="uaExportCsvBtn" class="ua-btn ua-btn-primary" target="_blank">
+			<a href="{$apiUrls.exportCsv|escape}" id="uaExportCsvBtn" class="ua-btn ua-btn-primary" target="_blank" rel="noopener noreferrer">
 				📥 {translate key="plugins.generic.userActivityPlugin.exportCsv"}
 			</a>
-			<a href="{$apiUrls.exportJson|escape}" id="uaExportJsonBtn" class="ua-btn ua-btn-dark" target="_blank">
+			<a href="{$apiUrls.exportJson|escape}" id="uaExportJsonBtn" class="ua-btn ua-btn-dark" target="_blank" rel="noopener noreferrer">
 				📋 {translate key="plugins.generic.userActivityPlugin.exportJson"}
 			</a>
 			<button type="button" id="uaPurgeOpenBtn" class="ua-btn ua-btn-danger">

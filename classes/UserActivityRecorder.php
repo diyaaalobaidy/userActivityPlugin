@@ -61,6 +61,9 @@ class UserActivityRecorder
     /** @var int|null Initial user ID at request start to detect session transitions */
     private static ?int $initialUserId = null;
 
+    /** @var bool Ensure request_payload is only attached once per request to avoid duplicating large blobs */
+    private static bool $payloadAttachedInRequest = false;
+
     /**
      * Tables excluded from raw SQL logging to prevent infinite recursion or high-frequency noise
      */
@@ -221,6 +224,14 @@ class UserActivityRecorder
                 }
             }
 
+            $requestPayload = $entry['request_payload'] ?? null;
+            if ($requestPayload === null && !self::$payloadAttachedInRequest) {
+                $requestPayload = UserActivityHelper::getRequestPayload();
+                if ($requestPayload !== null) {
+                    self::$payloadAttachedInRequest = true;
+                }
+            }
+
             self::$pendingEvents[] = [
                 'user_id' => $currentUserId,
                 'username' => $entry['username'] ?? null,
@@ -244,10 +255,14 @@ class UserActivityRecorder
                 'new_values' => $entry['new_values'] ?? null,
                 'where_conditions' => $entry['where_conditions'] ?? null,
                 'sql_query' => $entry['sql_query'] ?? null,
-                'request_payload' => $entry['request_payload'] ?? UserActivityHelper::getRequestPayload(),
+                'request_payload' => $requestPayload,
                 'metadata' => $entry['metadata'] ?? null,
                 'created_at' => $entry['created_at'] ?? date('Y-m-d H:i:s'),
             ];
+
+            if (count(self::$pendingEvents) >= 200 && DB::transactionLevel() === 0) {
+                self::flushPendingLogs();
+            }
         } catch (\Throwable $e) {
             UserActivityHelper::logError('Failed queueing activity event', $e);
         }
@@ -286,16 +301,45 @@ class UserActivityRecorder
 
             $bindings = is_array($query->bindings ?? null) ? $query->bindings : [];
 
-            // Parse affected columns and WHERE clauses in-memory
+            // Parse affected columns and WHERE clauses in-memory, redacting sensitive positional bindings
             $data = [];
             $whereData = [];
+            $redactedBindings = $bindings;
+            $isSensitiveTable = in_array($table, ['access_keys'], true);
 
             if ($operation === 'INSERT' || $operation === 'REPLACE') {
                 if (preg_match('/\(([`"\w\s,]+)\)\s+values/i', $sql, $colMatches)) {
                     $cols = array_map(fn ($c) => trim(trim($c), '`" '), explode(',', $colMatches[1]));
                     $colCount = count($cols);
+                    $bindingCount = count($bindings);
+                    $settingNameIdx = array_search('setting_name', $cols, true);
+                    $settingValIdx = array_search('setting_value', $cols, true);
+
                     for ($i = 0; $i < $colCount; $i++) {
                         $data[$cols[$i]] = $bindings[$i] ?? null;
+                    }
+
+                    // Redact across single-row and multi-row INSERT bindings
+                    if ($colCount > 0 && $bindingCount > 0) {
+                        for ($i = 0; $i < $bindingCount; $i++) {
+                            $col = $cols[$i % $colCount];
+                            if ($isSensitiveTable || UserActivityHelper::isSensitiveKey($col)) {
+                                $redactedBindings[$i] = '***REDACTED***';
+                            }
+                        }
+
+                        // Also redact setting_value in plugin_settings for every row whose setting_name is sensitive
+                        if ($table === 'plugin_settings' && $settingNameIdx !== false && $settingValIdx !== false) {
+                            for ($rowOffset = 0; $rowOffset + $colCount <= $bindingCount; $rowOffset += $colCount) {
+                                $rowSettingName = (string) ($bindings[$rowOffset + $settingNameIdx] ?? '');
+                                if ($rowSettingName !== '' && UserActivityHelper::isSensitiveKey($rowSettingName)) {
+                                    $redactedBindings[$rowOffset + $settingValIdx] = '***REDACTED***';
+                                    if ($rowOffset === 0 && array_key_exists('setting_value', $data)) {
+                                        $data['setting_value'] = '***REDACTED***';
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } elseif ($operation === 'UPDATE') {
@@ -307,14 +351,41 @@ class UserActivityRecorder
                     preg_match_all('/[`"]?([a-zA-Z0-9_]+)[`"]?\s*(?:=|<|>|<=|>=|<>|!=|like)\s*\?/i', $whereClause, $whereCols);
 
                     $bIdx = 0;
+                    $setValIdx = null;
                     if (!empty($setCols[1])) {
                         foreach ($setCols[1] as $col) {
-                            $data[$col] = $bindings[$bIdx++] ?? null;
+                            $data[$col] = $bindings[$bIdx] ?? null;
+                            if ($col === 'setting_value') {
+                                $setValIdx = $bIdx;
+                            }
+                            if ($isSensitiveTable || UserActivityHelper::isSensitiveKey($col)) {
+                                if (array_key_exists($bIdx, $redactedBindings)) {
+                                    $redactedBindings[$bIdx] = '***REDACTED***';
+                                }
+                            }
+                            $bIdx++;
                         }
                     }
                     if (!empty($whereCols[1])) {
                         foreach ($whereCols[1] as $col) {
-                            $whereData[$col] = $bindings[$bIdx++] ?? null;
+                            $whereData[$col] = $bindings[$bIdx] ?? null;
+                            if ($isSensitiveTable || UserActivityHelper::isSensitiveKey($col)) {
+                                if (array_key_exists($bIdx, $redactedBindings)) {
+                                    $redactedBindings[$bIdx] = '***REDACTED***';
+                                }
+                            }
+                            $bIdx++;
+                        }
+                    }
+                    if ($table === 'plugin_settings') {
+                        $settingName = (string) ($data['setting_name'] ?? $whereData['setting_name'] ?? '');
+                        if ($settingName !== '' && UserActivityHelper::isSensitiveKey($settingName)) {
+                            if ($setValIdx !== null && array_key_exists($setValIdx, $redactedBindings)) {
+                                $redactedBindings[$setValIdx] = '***REDACTED***';
+                            }
+                            if (array_key_exists('setting_value', $data)) {
+                                $data['setting_value'] = '***REDACTED***';
+                            }
                         }
                     }
                 }
@@ -325,7 +396,13 @@ class UserActivityRecorder
                     $bIdx = 0;
                     if (!empty($whereCols[1])) {
                         foreach ($whereCols[1] as $col) {
-                            $whereData[$col] = $bindings[$bIdx++] ?? null;
+                            $whereData[$col] = $bindings[$bIdx] ?? null;
+                            if ($isSensitiveTable || UserActivityHelper::isSensitiveKey($col)) {
+                                if (array_key_exists($bIdx, $redactedBindings)) {
+                                    $redactedBindings[$bIdx] = '***REDACTED***';
+                                }
+                            }
+                            $bIdx++;
                         }
                     }
                 }
@@ -390,8 +467,15 @@ class UserActivityRecorder
             $contextSnap = UserActivityHelper::getContextSnapshot();
 
             // Build sanitized interpolated SQL for audit inspection
-            $sanitizedBindings = UserActivityHelper::sanitizeData($bindings);
-            $interpolatedSql = self::interpolateSql($sql, $sanitizedBindings);
+            $interpolatedSql = self::interpolateSql($sql, $redactedBindings);
+
+            $requestPayload = null;
+            if (!self::$payloadAttachedInRequest) {
+                $requestPayload = UserActivityHelper::getRequestPayload();
+                if ($requestPayload !== null) {
+                    self::$payloadAttachedInRequest = true;
+                }
+            }
 
             self::$pendingQueries[] = [
                 'user_id' => $currentUserId,
@@ -409,9 +493,14 @@ class UserActivityRecorder
                 'time_ms' => $query->time ?? null,
                 'http_method' => $_SERVER['REQUEST_METHOD'] ?? (PHP_SAPI === 'cli' ? 'CLI' : 'GET'),
                 'request_url' => $_SERVER['REQUEST_URI'] ?? (PHP_SAPI === 'cli' ? implode(' ', $_SERVER['argv'] ?? []) : null),
-                'request_payload' => UserActivityHelper::getRequestPayload(),
+                'request_payload' => $requestPayload,
                 'created_at' => date('Y-m-d H:i:s'),
             ];
+
+            // Prevent unbounded memory growth in long-running CLI scripts or bulk imports
+            if (count(self::$pendingQueries) >= 200 && DB::transactionLevel() === 0) {
+                self::flushPendingLogs();
+            }
         } catch (\Throwable $e) {
             UserActivityHelper::logError('onDatabaseQuery error', $e);
         }

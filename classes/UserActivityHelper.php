@@ -296,45 +296,12 @@ class UserActivityHelper
     }
 
     /**
-     * Resolve real client IP address bypassing reverse proxies, Cloudflare, and load balancers
+     * Resolve client IP address safely using OJS's configured remote address
+     * (which respects trust_x_forwarded_for) without blindly trusting spoofable proxy headers.
      */
     public static function getRealClientIp(): string
     {
         try {
-            $headers = [
-                'HTTP_CF_CONNECTING_IP',
-                'HTTP_X_REAL_IP',
-                'HTTP_X_FORWARDED_FOR',
-                'HTTP_CLIENT_IP',
-                'HTTP_X_CLUSTER_CLIENT_IP',
-            ];
-
-            foreach ($headers as $header) {
-                if (!empty($_SERVER[$header])) {
-                    $value = (string) $_SERVER[$header];
-                    if (str_contains($value, ',')) {
-                        $ips = explode(',', $value);
-                        foreach ($ips as $ip) {
-                            $ip = trim($ip);
-                            if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
-                                return $ip;
-                            }
-                        }
-                        foreach ($ips as $ip) {
-                            $ip = trim($ip);
-                            if (filter_var($ip, FILTER_VALIDATE_IP)) {
-                                return $ip;
-                            }
-                        }
-                    } else {
-                        $ip = trim($value);
-                        if (filter_var($ip, FILTER_VALIDATE_IP)) {
-                            return $ip;
-                        }
-                    }
-                }
-            }
-
             try {
                 $ojsIp = Application::get()->getRequest()?->getRemoteAddr();
                 if ($ojsIp && filter_var($ojsIp, FILTER_VALIDATE_IP)) {
@@ -366,17 +333,22 @@ class UserActivityHelper
     }
 
     /**
-     * Get current session ID or identifier safely
+     * Get a hashed session identifier so sessions can be correlated without storing raw hijackable session IDs
      */
     public static function getSessionIdentifier(): ?string
     {
         try {
+            $rawId = null;
             if (session_status() === PHP_SESSION_ACTIVE && session_id()) {
-                return substr(session_id(), 0, 128);
+                $rawId = session_id();
+            } else {
+                $session = Application::get()->getRequest()?->getSession();
+                if ($session && method_exists($session, 'getId')) {
+                    $rawId = (string) $session->getId();
+                }
             }
-            $session = Application::get()->getRequest()?->getSession();
-            if ($session && method_exists($session, 'getId')) {
-                return substr((string) $session->getId(), 0, 128);
+            if ($rawId) {
+                return substr(hash('sha256', $rawId), 0, 32);
             }
         } catch (\Throwable) {
         }
@@ -461,6 +433,27 @@ class UserActivityHelper
     }
 
     /**
+     * Check whether a field/column name is sensitive and should be redacted
+     */
+    public static function isSensitiveKey(string $key): bool
+    {
+        $lowerKey = strtolower($key);
+        $sensitivePatterns = [
+            'password', 'oldpassword', 'newpassword', 'confirmpassword', 'pass', 'passwd',
+            'secret', 'token', 'csrf', 'csrftoken', 'apikey', 'api_key', 'private_key',
+            'authorization', 'access_key', 'key_hash', 'salt',
+        ];
+
+        foreach ($sensitivePatterns as $pattern) {
+            if (str_contains($lowerKey, $pattern)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Redact sensitive keys (passwords, secrets, tokens, API keys) from any array or value
      */
     public static function sanitizeData(mixed $data): mixed
@@ -469,23 +462,9 @@ class UserActivityHelper
             return $data;
         }
 
-        $sensitivePatterns = [
-            'password', 'oldpassword', 'newpassword', 'confirmpassword', 'pass',
-            'secret', 'token', 'csrf', 'csrftoken', 'apikey', 'api_key', 'private_key', 'authorization',
-        ];
-
         $result = [];
         foreach ($data as $key => $val) {
-            $lowerKey = strtolower((string) $key);
-            $isSensitive = false;
-            foreach ($sensitivePatterns as $pattern) {
-                if (str_contains($lowerKey, $pattern)) {
-                    $isSensitive = true;
-                    break;
-                }
-            }
-
-            if ($isSensitive) {
+            if (self::isSensitiveKey((string) $key)) {
                 $result[$key] = '***REDACTED***';
             } elseif (is_array($val)) {
                 $result[$key] = self::sanitizeData($val);

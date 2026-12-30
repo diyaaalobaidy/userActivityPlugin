@@ -23,6 +23,7 @@
         } catch (e) {
             console.error('[UserActivityPlugin] Failed parsing API URLs', e);
         }
+        var csrfToken = container.getAttribute('data-csrf-token') || '';
 
         var currentPage = 1;
         var currentDetailItem = null;
@@ -505,13 +506,21 @@
 
                 var formData = new URLSearchParams();
                 formData.set('days', days);
+                if (csrfToken) {
+                    formData.set('csrfToken', csrfToken);
+                }
+
+                var headers = {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    'Accept': 'application/json'
+                };
+                if (csrfToken) {
+                    headers['X-Csrf-Token'] = csrfToken;
+                }
 
                 fetch(apiUrls.purgeLogs, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/x-www-form-urlencoded',
-                        'Accept': 'application/json'
-                    },
+                    headers: headers,
                     credentials: 'same-origin',
                     body: formData.toString()
                 })

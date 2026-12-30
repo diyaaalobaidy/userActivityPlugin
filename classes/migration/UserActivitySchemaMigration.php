@@ -56,17 +56,13 @@ class UserActivitySchemaMigration extends Migration
                 $table->longText('metadata')->nullable();
                 $table->dateTime('created_at')->useCurrent();
 
-                $table->index(['user_id'], 'ual_user_id_idx');
                 $table->index(['username'], 'ual_username_idx');
                 $table->index(['context_id'], 'ual_context_id_idx');
-                $table->index(['event_category'], 'ual_category_idx');
                 $table->index(['event_type'], 'ual_type_idx');
-                $table->index(['table_name'], 'ual_table_idx');
-                $table->index(['operation'], 'ual_operation_idx');
                 $table->index(['ip_address'], 'ual_ip_idx');
-                $table->index(['created_at'], 'ual_created_at_idx');
 
                 // High-performance composite indexes for filtered pagination and sorting
+                // (Also serve as left-most prefix indexes for created_at, event_category, operation, table_name, user_id)
                 $table->index(['created_at', 'activity_id'], 'ual_created_activity_idx');
                 $table->index(['event_category', 'activity_id'], 'ual_category_activity_idx');
                 $table->index(['operation', 'activity_id'], 'ual_operation_activity_idx');

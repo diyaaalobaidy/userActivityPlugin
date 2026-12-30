@@ -19,10 +19,10 @@
 			<a href="{$dashboardUrl|escape}" class="pkp_button pkp_button_primary" style="background: #1d4ed8; color: #fff; text-decoration: none; padding: 6px 14px; border-radius: 6px; font-weight: 600;">
 				🚀 {translate key="plugins.generic.userActivityPlugin.openFullDashboard"}
 			</a>
-			<a href="{$exportCsvUrl|escape}" class="pkp_button" target="_blank" style="text-decoration: none; padding: 6px 12px; border-radius: 6px;">
+			<a href="{$exportCsvUrl|escape}" class="pkp_button" target="_blank" rel="noopener noreferrer" style="text-decoration: none; padding: 6px 12px; border-radius: 6px;">
 				📥 CSV
 			</a>
-			<a href="{$exportJsonUrl|escape}" class="pkp_button" target="_blank" style="text-decoration: none; padding: 6px 12px; border-radius: 6px;">
+			<a href="{$exportJsonUrl|escape}" class="pkp_button" target="_blank" rel="noopener noreferrer" style="text-decoration: none; padding: 6px 12px; border-radius: 6px;">
 				📋 JSON
 			</a>
 		</div>

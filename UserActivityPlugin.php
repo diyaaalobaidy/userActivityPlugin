@@ -157,6 +157,15 @@ class UserActivityPlugin extends GenericPlugin
         $checked = true;
 
         try {
+            if (class_exists(\Illuminate\Support\Facades\Cache::class)) {
+                try {
+                    if (\Illuminate\Support\Facades\Cache::get('ua_sitewide_checked')) {
+                        return;
+                    }
+                } catch (\Throwable) {
+                }
+            }
+
             DB::table('versions')
                 ->where('product', 'userActivityPlugin')
                 ->where(function ($q) {
@@ -167,6 +176,13 @@ class UserActivityPlugin extends GenericPlugin
                     'sitewide' => 1,
                     'current' => 1,
                 ]);
+
+            if (class_exists(\Illuminate\Support\Facades\Cache::class)) {
+                try {
+                    \Illuminate\Support\Facades\Cache::put('ua_sitewide_checked', true, 86400);
+                } catch (\Throwable) {
+                }
+            }
         } catch (\Throwable) {
         }
     }

@@ -93,6 +93,7 @@ class UserActivityHandler extends Handler
     {
         if (!UserActivityHelper::isCurrentUserAdmin($request)) {
             header('HTTP/1.1 403 Forbidden');
+            header('Content-Type: application/json; charset=utf-8');
             echo json_encode(['error' => 'Forbidden: Site Administrator access required.']);
             exit;
         }
@@ -141,6 +142,13 @@ class UserActivityHandler extends Handler
             'purgeLogs' => $plugin->getPageUrl($request, 'purgeLogs'),
         ];
 
+        $csrfToken = '';
+        try {
+            $session = $request->getSession();
+            $csrfToken = $session && method_exists($session, 'token') ? (string) $session->token() : '';
+        } catch (\Throwable) {
+        }
+
         $templateMgr->assign([
             'pageTitle' => UserActivityHelper::translate('plugins.generic.userActivityPlugin.pageTitle', [], 'System User Activity & Database Audit Log'),
             'stats' => $stats,
@@ -149,6 +157,7 @@ class UserActivityHandler extends Handler
             'pagination' => $queryResult['pagination'],
             'apiUrls' => $apiUrls,
             'apiUrlsJson' => json_encode($apiUrls, JSON_UNESCAPED_SLASHES),
+            'csrfToken' => $csrfToken,
             'isModal' => (bool) $request->getUserVar('modal'),
         ]);
 
@@ -267,7 +276,19 @@ class UserActivityHandler extends Handler
     }
 
     /**
-     * Export filtered activity logs to CSV
+     * Neutralize spreadsheet formula injection characters in CSV cells
+     */
+    protected function sanitizeCsvCell(mixed $value): string
+    {
+        $str = (string) ($value ?? '');
+        if ($str !== '' && in_array($str[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+            return "'" . $str;
+        }
+        return $str;
+    }
+
+    /**
+     * Export filtered activity logs to CSV (streamed to avoid memory exhaustion)
      */
     public function exportCsv($args, $request)
     {
@@ -276,7 +297,7 @@ class UserActivityHandler extends Handler
         UserActivityRecorder::flushPendingLogs();
 
         $builder = $this->buildFilteredQuery($request);
-        $rows = $builder->orderByDesc('activity_id')->limit(10000)->get();
+        $rows = $builder->orderByDesc('activity_id')->limit(10000)->cursor();
 
         $filename = 'ojs-user-activity-audit-' . date('Y-m-d_His') . '.csv';
 
@@ -319,25 +340,25 @@ class UserActivityHandler extends Handler
                 $r->activity_id,
                 $r->created_at,
                 $r->user_id ?? '',
-                $r->username ?? 'System / Guest',
-                $r->user_full_name ?? '',
-                $r->user_email ?? '',
-                $r->user_roles ?? '',
-                $r->context_path ?? 'site',
-                $r->ip_address ?? '',
-                $r->event_category,
-                $r->event_type,
-                $r->operation ?? '',
-                $r->table_name ?? '',
-                $r->record_id ?? '',
-                $r->action_summary,
-                $r->http_method ?? '',
-                $r->request_url ?? '',
-                $r->old_values ?? '',
-                $r->new_values ?? '',
-                $r->where_conditions ?? '',
-                $r->sql_query ?? '',
-                $r->user_agent ?? '',
+                $this->sanitizeCsvCell($r->username ?? 'System / Guest'),
+                $this->sanitizeCsvCell($r->user_full_name ?? ''),
+                $this->sanitizeCsvCell($r->user_email ?? ''),
+                $this->sanitizeCsvCell($r->user_roles ?? ''),
+                $this->sanitizeCsvCell($r->context_path ?? 'site'),
+                $this->sanitizeCsvCell($r->ip_address ?? ''),
+                $this->sanitizeCsvCell($r->event_category),
+                $this->sanitizeCsvCell($r->event_type),
+                $this->sanitizeCsvCell($r->operation ?? ''),
+                $this->sanitizeCsvCell($r->table_name ?? ''),
+                $this->sanitizeCsvCell($r->record_id ?? ''),
+                $this->sanitizeCsvCell($r->action_summary),
+                $this->sanitizeCsvCell($r->http_method ?? ''),
+                $this->sanitizeCsvCell($r->request_url ?? ''),
+                $this->sanitizeCsvCell($r->old_values ?? ''),
+                $this->sanitizeCsvCell($r->new_values ?? ''),
+                $this->sanitizeCsvCell($r->where_conditions ?? ''),
+                $this->sanitizeCsvCell($r->sql_query ?? ''),
+                $this->sanitizeCsvCell($r->user_agent ?? ''),
             ]);
         }
 
@@ -346,7 +367,7 @@ class UserActivityHandler extends Handler
     }
 
     /**
-     * Export filtered activity logs to JSON
+     * Export filtered activity logs to JSON (streamed to avoid memory exhaustion)
      */
     public function exportJson($args, $request)
     {
@@ -355,12 +376,7 @@ class UserActivityHandler extends Handler
         UserActivityRecorder::flushPendingLogs();
 
         $builder = $this->buildFilteredQuery($request);
-        $rows = $builder->orderByDesc('activity_id')->limit(10000)->get();
-
-        $items = [];
-        foreach ($rows as $r) {
-            $items[] = $this->formatActivityRow($r, true);
-        }
+        $rows = $builder->orderByDesc('activity_id')->limit(10000)->cursor();
 
         $filename = 'ojs-user-activity-audit-' . date('Y-m-d_His') . '.json';
 
@@ -369,11 +385,18 @@ class UserActivityHandler extends Handler
         header('Pragma: no-cache');
         header('Expires: 0');
 
-        echo json_encode([
-            'exportedAt' => date('c'),
-            'totalExported' => count($items),
-            'records' => $items,
-        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        echo '{"exportedAt":' . json_encode(date('c')) . ',"records":[';
+        $first = true;
+        $count = 0;
+        foreach ($rows as $r) {
+            if (!$first) {
+                echo ',';
+            }
+            $first = false;
+            $count++;
+            echo json_encode($this->formatActivityRow($r, true), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        }
+        echo '],"totalExported":' . $count . '}';
         exit;
     }
 
@@ -387,7 +410,15 @@ class UserActivityHandler extends Handler
 
         if (strtoupper($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
             header('HTTP/1.1 405 Method Not Allowed');
+            header('Content-Type: application/json; charset=utf-8');
             echo json_encode(['status' => false, 'error' => 'Method not allowed']);
+            exit;
+        }
+
+        if (!$request->checkCSRF()) {
+            header('HTTP/1.1 403 Forbidden');
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['status' => false, 'error' => 'Invalid CSRF token.']);
             exit;
         }
 
@@ -395,12 +426,27 @@ class UserActivityHandler extends Handler
         $deletedCount = 0;
 
         if ($days <= 0) {
-            $deletedCount = DB::table('user_activity_logs')->delete();
+            $deletedCount = (int) DB::table('user_activity_logs')->count();
+            DB::table('user_activity_logs')->truncate();
         } else {
             $cutoff = date('Y-m-d H:i:s', strtotime("-{$days} days"));
-            $deletedCount = DB::table('user_activity_logs')
-                ->where('created_at', '<', $cutoff)
-                ->delete();
+            // Portable batched deletes (works on both MySQL and PostgreSQL without DELETE ... LIMIT)
+            do {
+                $ids = DB::table('user_activity_logs')
+                    ->where('created_at', '<', $cutoff)
+                    ->limit(5000)
+                    ->pluck('activity_id')
+                    ->toArray();
+
+                if (empty($ids)) {
+                    break;
+                }
+
+                $batchDeleted = DB::table('user_activity_logs')
+                    ->whereIn('activity_id', $ids)
+                    ->delete();
+                $deletedCount += $batchDeleted;
+            } while ($batchDeleted > 0);
         }
 
         // Record that the admin purged logs
@@ -485,14 +531,14 @@ class UserActivityHandler extends Handler
         }
 
         if ($ipAddress !== '') {
-            $q->where('ip_address', 'like', '%' . $ipAddress . '%');
+            $q->where('ip_address', 'like', $ipAddress . '%');
         }
 
-        if ($dateFrom !== '') {
+        if ($dateFrom !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom)) {
             $q->where('created_at', '>=', $dateFrom . ' 00:00:00');
         }
 
-        if ($dateTo !== '') {
+        if ($dateTo !== '' && preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateTo)) {
             $q->where('created_at', '<=', $dateTo . ' 23:59:59');
         }
 
@@ -683,7 +729,7 @@ class UserActivityHandler extends Handler
 
             if (class_exists(\Illuminate\Support\Facades\Cache::class)) {
                 try {
-                    \Illuminate\Support\Facades\Cache::put('ua_summary_stats', $stats, 45);
+                    \Illuminate\Support\Facades\Cache::put('ua_summary_stats', $stats, 120);
                 } catch (\Throwable) {
                 }
             }
@@ -742,28 +788,37 @@ class UserActivityHandler extends Handler
                 ];
             }
 
-            // Users: Query directly from the users table (orders of magnitude faster than full audit log scan)
+            // Users: Fetch up to 300 distinct users first, then batch-load their names to avoid Cartesian joins
             $userOptions = [];
             try {
-                $users = DB::table('users as u')
-                    ->leftJoin('user_settings as us_given', function ($j) {
-                        $j->on('u.user_id', '=', 'us_given.user_id')->where('us_given.setting_name', '=', 'givenName');
-                    })
-                    ->leftJoin('user_settings as us_family', function ($j) {
-                        $j->on('u.user_id', '=', 'us_family.user_id')->where('us_family.setting_name', '=', 'familyName');
-                    })
-                    ->select('u.user_id', 'u.username', 'us_given.setting_value as given_name', 'us_family.setting_value as family_name')
-                    ->orderBy('u.username')
+                $users = DB::table('users')
+                    ->select('user_id', 'username')
+                    ->orderBy('username')
                     ->limit(300)
                     ->get();
 
-                $seenUserIds = [];
-                foreach ($users as $u) {
-                    if (isset($seenUserIds[$u->user_id])) {
-                        continue;
+                $userIds = $users->pluck('user_id')->toArray();
+                $givenNames = [];
+                $familyNames = [];
+
+                if (!empty($userIds)) {
+                    $settings = DB::table('user_settings')
+                        ->whereIn('user_id', $userIds)
+                        ->whereIn('setting_name', ['givenName', 'familyName'])
+                        ->select('user_id', 'setting_name', 'setting_value')
+                        ->get();
+
+                    foreach ($settings as $s) {
+                        if ($s->setting_name === 'givenName' && !isset($givenNames[$s->user_id]) && $s->setting_value !== '') {
+                            $givenNames[$s->user_id] = $s->setting_value;
+                        } elseif ($s->setting_name === 'familyName' && !isset($familyNames[$s->user_id]) && $s->setting_value !== '') {
+                            $familyNames[$s->user_id] = $s->setting_value;
+                        }
                     }
-                    $seenUserIds[$u->user_id] = true;
-                    $fullName = trim(($u->given_name ?? '') . ' ' . ($u->family_name ?? ''));
+                }
+
+                foreach ($users as $u) {
+                    $fullName = trim(($givenNames[$u->user_id] ?? '') . ' ' . ($familyNames[$u->user_id] ?? ''));
                     $label = ($fullName ?: $u->username) . ($u->username ? " (@{$u->username})" : '') . " [#{$u->user_id}]";
                     $userOptions[] = [
                         'value' => $u->user_id,
@@ -771,16 +826,6 @@ class UserActivityHandler extends Handler
                     ];
                 }
             } catch (\Throwable) {
-                try {
-                    $basicUsers = DB::table('users')->select('user_id', 'username')->orderBy('username')->limit(300)->get();
-                    foreach ($basicUsers as $bu) {
-                        $userOptions[] = [
-                            'value' => $bu->user_id,
-                            'label' => "@{$bu->username} [#{$bu->user_id}]",
-                        ];
-                    }
-                } catch (\Throwable) {
-                }
             }
 
             $journals = [];
